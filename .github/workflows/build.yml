@@ -10,6 +10,7 @@ jobs:
       - uses: subosito/flutter-action@v2
         with: {flutter-version: "3.29.2"}
       - run: pip install "flet[all]==0.28.3"
+      - run: mkdir -p assets && cp icon.png assets/icon.png
       - run: flet build apk --exclude .git .github --verbose
       - uses: actions/upload-artifact@v4
         with: {name: bourse-apk, path: build/apk}
