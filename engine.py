@@ -181,3 +181,14 @@ def fund_stats(data):
     ret = (c[-1] / c[0] - 1) * 100
     risk = avg([abs(b/a - 1) for a, b in zip(c, c[1:])]) * 100
     return ret, risk, len(c)
+
+def days(code):
+    rows = get(f"/ClosingPrice/GetClosingPriceDailyList/{code}/60")["closingPriceDaily"]
+    return sum(r["qTotTran5J"] > 0 for r in rows)
+
+def codal(title):
+    q = urllib.parse.urlencode(dict(Audited="true", NotAudited="true", Category=-1, LetterType=-1, PageNumber=1,
+        Childs="false", Mains="true", Title=title, search="true"))
+    req = urllib.request.Request("https://search.codal.ir/api/search/v2/q?" + q, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=25, context=CTX) as r:
+        return json.load(r)["Letters"]
