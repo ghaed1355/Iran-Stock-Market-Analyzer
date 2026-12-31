@@ -1,0 +1,465 @@
+import urllib.parse, json, ssl, urllib.request
+from concurrent.futures import ThreadPoolExecutor
+import certifi
+import flet as ft
+
+API = "https://cdn.tsetmc.com/api"
+CTX = ssl.create_default_context(cafile=certifi.where())
+BG, CARD, GOLD, UP, DOWN, MUTED = "#0A1420", "#132235", "#F0B90B", "#16C784", "#EA3943", "#8A9BB2"
+
+def get(path):
+    req = urllib.request.Request(API + path, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=20, context=CTX) as r:
+        return json.load(r)
+
+def history(code):
+    rows = get(f"/ClosingPrice/GetClosingPriceDailyList/{code}/0")["closingPriceDaily"]
+    rows = sorted((r for r in rows if r["qTotTran5J"] > 0), key=lambda r: r["dEven"], reverse=True)
+    out, k = [], 1.0
+    for i, r in enumerate(rows[:250]):
+        out.append((r["priceMax"] * k, r["priceMin"] * k, r["pClosing"] * k, r["qTotTran5J"]))
+        if i + 1 < len(rows) and rows[i + 1]["pClosing"]:  # تعدیل قیمت
+            k *= r["priceYesterday"] / rows[i + 1]["pClosing"] or 1
+    return out[::-1]
+
+def ema(v, n):
+    out = [v[0]]
+    for x in v[1:]:
+        out.append(out[-1] + (x - out[-1]) * 2 / (n + 1))
+    return out
+
+def sar(h, l):
+    up, s, ep, af = True, l[0], h[0], 0.02
+    for i in range(1, len(h)):
+        s += af * (ep - s)
+        if (up and l[i] < s) or (not up and h[i] > s):
+            up, s, ep, af = not up, ep, (l[i] if up else h[i]), 0.02
+        elif (up and h[i] > ep) or (not up and l[i] < ep):
+            ep, af = (h[i] if up else l[i]), min(af + 0.02, 0.2)
+    return 1 if up else -1
+
+def analyze(data):
+    h, l, c, v = (list(x) for x in zip(*data))
+    p, n = c[-1], len(c)
+    avg = lambda a: sum(a) / len(a)
+    sign = lambda x: 1 if x > 0 else -1 if x < 0 else 0
+    zone = lambda x, lo, hi: 1 if x < lo else -1 if x > hi else 0
+    mid = lambda k: (max(h[-k:]) + min(l[-k:])) / 2
+    d = [c[i] - c[i-1] for i in range(1, n)]
+    gain, loss = sum(max(x, 0) for x in d[-14:]), sum(max(-x, 0) for x in d[-14:])
+    rsi = 100 * gain / (gain + loss) if gain + loss else 50
+    macd = [a - b for a, b in zip(ema(c, 12), ema(c, 26))]
+    sma20, sma50 = avg(c[-20:]), avg(c[-50:])
+    std = avg([(x - sma20) ** 2 for x in c[-20:]]) ** 0.5
+    hh, ll = max(h[-14:]), min(l[-14:])
+    stoch = 100 * (p - ll) / (hh - ll) if hh > ll else 50
+    tp = [(h[i] + l[i] + c[i]) / 3 for i in range(n)]
+    tm = avg(tp[-20:])
+    md = avg([abs(x - tm) for x in tp[-20:]])
+    cci = (tp[-1] - tm) / (0.015 * md) if md else 0
+    rng = range(n - 14, n)
+    pos = sum(tp[i] * v[i] for i in rng if tp[i] > tp[i-1])
+    neg = sum(tp[i] * v[i] for i in rng if tp[i] < tp[i-1])
+    mfi = 100 * pos / (pos + neg) if pos + neg else 50
+    cmf = sum(((2 * c[i] - h[i] - l[i]) / (h[i] - l[i]) if h[i] > l[i] else 0) * v[i]
+              for i in range(n - 20, n))
+    obv = [0]
+    for i in range(1, n):
+        obv.append(obv[-1] + sign(d[i-1]) * v[i])
+    dm_up = sum(max(h[i] - h[i-1], 0) for i in rng if h[i] - h[i-1] > l[i-1] - l[i])
+    dm_dn = sum(max(l[i-1] - l[i], 0) for i in rng if l[i-1] - l[i] > h[i] - h[i-1])
+    hs, ls = h[-26:], l[-26:]
+    aroon = hs[::-1].index(max(hs)) - ls[::-1].index(min(ls))
+    vwma = sum(c[i] * v[i] for i in range(n - 20, n)) / sum(v[-20:])
+    atr = avg([max(h[i] - l[i], abs(h[i] - c[i-1]), abs(l[i] - c[i-1])) for i in rng])
+    groups = {
+        "روند": [("SMA 20", sign(p - sma20)), ("SMA 20/50", sign(sma20 - sma50)),
+                 ("EMA 9/21", sign(ema(c, 9)[-1] - ema(c, 21)[-1])),
+                 ("MACD", sign(macd[-1] - ema(macd, 9)[-1])), ("DMI", sign(dm_up - dm_dn)),
+                 ("ایچیموکو", sign(mid(9) - mid(26))), ("پارابولیک SAR", sar(h, l)),
+                 ("آرون", sign(-aroon))],
+        "نوسان‌گرها": [("RSI", zone(rsi, 30, 70)), ("استوکاستیک", zone(stoch, 20, 80)),
+                       ("CCI", zone(cci, -100, 100)), ("ویلیامز %R", zone(stoch - 100, -80, -20)),
+                       ("ROC 12", sign(p - c[-13])),
+                       ("بولینگر", zone(p, sma20 - 2 * std, sma20 + 2 * std))],
+        "حجم": [("OBV", sign(obv[-1] - avg(obv[-20:]))), ("MFI", zone(mfi, 20, 80)),
+                ("CMF", sign(cmf)), ("VWMA 20", sign(p - vwma))],
+    }
+    return p, rsi, atr, groups
+
+CODAL = "https://search.codal.ir/api/search/v2/q?"
+
+def extras(code, data):
+    out = []
+    h = [x[0] for x in data[-120:]]
+    l = [x[1] for x in data[-120:]]
+    p, top, low = data[-1][2], max(h), min(l)
+    levels = [top - r * (top - low) for r in (0.236, 0.382, 0.5, 0.618, 0.786)]
+    out.append(("حمایت (فیبوناچی)", f"{max((x for x in levels if x < p), default=low):,.0f}"))
+    out.append(("مقاومت (فیبوناچی)", f"{min((x for x in levels if x > p), default=top):,.0f}"))
+    try:
+        eps = get(f"/Instrument/GetInstrumentInfo/{code}")["instrumentInfo"]["eps"]
+        value = float(eps.get("estimatedEPS") or 0)
+        out.append(("P/E", f"{p / value:.1f}" if value > 0 else "-"))
+        out.append(("P/E گروه", str(eps.get("sectorPE") or "-")))
+    except Exception:
+        pass
+    return out
+
+def scan_one(item):
+    try:
+        data = history(item["insCode"])
+        if len(data) < 60:
+            return None
+        score = sum(v for g in analyze(data)[3].values() for _, v in g)
+        return score, item["lva"], item["insCode"], data[-1][2]
+    except Exception:
+        return None
+
+def market():
+    q = urllib.parse.urlencode({"market": 0, "industrialGroup": "", "paperTypes[0]": 1, "paperTypes[1]": 2,
+                                "showTraded": "false", "withBestLimits": "true", "hEven": 0, "RefID": 0})
+    rows = get("/ClosingPrice/GetMarketWatch?" + q)["marketwatch"]
+    rows = [r for r in rows if not any(c.isdigit() for c in r["lva"])]
+    rows.sort(key=lambda r: r.get("qtc") or 0, reverse=True)
+    with ThreadPoolExecutor(8) as pool:
+        return sorted(filter(None, pool.map(scan_one, rows[:40])), reverse=True)
+
+def codal():
+    found = []
+    for page in range(1, 6):
+        q = urllib.parse.urlencode({"PageNumber": page, "search": "true", "LetterType": -1, "Category": -1,
+            "CompanyType": -1, "CompanyState": -1, "Length": -1, "Audited": "true", "NotAudited": "true",
+            "Mains": "true", "Childs": "false", "Consolidatable": "true", "NotConsolidatable": "true",
+            "Publisher": "false"})
+        req = urllib.request.Request(CODAL + q, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=20, context=CTX) as r:
+            found += json.load(r).get("Letters") or []
+    words = ("مجمع", "افزایش سرمایه", "سود", "عرضه اولیه", "پذیرش و عرضه")
+    return [(x.get("Symbol", ""), x.get("Title", "")) for x in found
+            if any(w in x.get("Title", "") for w in words)]
+
+def slope(pts):
+    mx, my = sum(x for x, _ in pts) / len(pts), sum(y for _, y in pts) / len(pts)
+    var = sum((x - mx) ** 2 for x, _ in pts)
+    m = sum((x - mx) * (y - my) for x, y in pts) / var if var else 0
+    return m, my - m * mx
+
+def triangle(data):
+    for days in (90, 60, 130, 45):
+        for rad in (3, 2):
+            h, l, c = ([x[i] for x in data[-days:]] for i in (0, 1, 2))
+            pk = [(i, h[i]) for i in range(rad, len(h) - rad) if h[i] == max(h[i-rad:i+rad+1])][-3:]
+            tr = [(i, l[i]) for i in range(rad, len(l) - rad) if l[i] == min(l[i-rad:i+rad+1])][-3:]
+            if len(pk) < 3 or len(tr) < 3:
+                continue
+            (mh, bh), (ml, bl) = slope(pk), slope(tr)
+            if any(abs(y - m * x - b) > 0.035 * y for pts, m, b in ((pk, mh, bh), (tr, ml, bl)) for x, y in pts):
+                continue
+            last, start = len(c) - 1, min(pk[0][0], tr[0][0])
+            top, bot = mh * last + bh, ml * last + bl
+            gap = mh * start + bh - ml * start - bl
+            if top <= bot or gap <= 0 or top - bot >= 0.85 * gap:
+                continue
+            up, dn, f = mh / c[-1], ml / c[-1], 0.0015
+            kind = ("مثلث صعودی" if abs(up) <= f and dn > f else "مثلث نزولی" if abs(dn) <= f and up < -f else
+                    "مثلث متقارن" if up < -f and dn > f else "کنج صعودی" if up > f and dn > f else
+                    "کنج نزولی" if up < -f and dn < -f else "")
+            if kind:
+                state = "شکست رو به بالا" if c[-1] > top else "شکست رو به پایین" if c[-1] < bot else "در حال تشکیل"
+                return f"{kind}، {state}"
+    return ""
+
+def ichimoku(data):
+    mid = lambda k, end: (max(x[0] for x in data[max(0, end-k):end]) + min(x[1] for x in data[max(0, end-k):end])) / 2
+    n = len(data)
+    past = n - 26
+    return [("تنکان‌سن", mid(9, n)), ("کیجون‌سن", mid(26, n)),
+            ("سنکو A", (mid(9, past) + mid(26, past)) / 2), ("سنکو B", mid(52, past))]
+
+def money_history(code):
+    rows = get(f"/ClientType/GetClientTypeHistory/{code}")["clientType"]
+    rows = sorted(rows, key=lambda x: x["recDate"], reverse=True)[:5]
+    return [(str(r["recDate"]), (r["buy_I_Value"] - r["sell_I_Value"]) / 1e10) for r in rows]
+
+def watch(kind):
+    q = {"market": 0, "industrialGroup": "", "showTraded": "false", "withBestLimits": "true", "hEven": 0, "RefID": 0}
+    q.update({f"paperTypes[{i}]": k for i, k in enumerate(kind)})
+    return get("/ClosingPrice/GetMarketWatch?" + urllib.parse.urlencode(q))["marketwatch"]
+
+def stocks(limit):
+    rows = [r for r in watch((1, 2)) if not any(c.isdigit() for c in r["lva"])]
+    return sorted(rows, key=lambda r: r.get("qtc") or 0, reverse=True)[:limit]
+
+def parallel(fn, rows):
+    def safe(r):
+        try:
+            return fn(r)
+        except Exception:
+            return None
+    with ThreadPoolExecutor(8) as pool:
+        return [x for x in pool.map(safe, rows) if x]
+
+def triangles():
+    def one(r):
+        data = history(r["insCode"])
+        t = triangle(data)
+        return t and (r["lva"], r["insCode"], t)
+    return parallel(one, stocks(100))
+
+def funds():
+    def one(r):
+        c = [x[2] for x in history(r["insCode"])][-61:]
+        ret = [b / a - 1 for a, b in zip(c, c[1:])]
+        mean = sum(ret) / len(ret)
+        risk = 100 * (sum((x - mean) ** 2 for x in ret) / len(ret)) ** 0.5
+        yearly = 100 * ((c[-1] / c[0]) ** (240 / len(ret)) - 1)
+        if len(c) == 61 and risk < 0.5 and yearly > 0:
+            return yearly, risk, r["lva"]
+    return sorted(parallel(one, watch((8,))[:100]), reverse=True)[:15]
+
+def new_listings():
+    def one(r):
+        rows = get(f"/ClosingPrice/GetClosingPriceDailyList/{r['insCode']}/136")["closingPriceDaily"]
+        rows = [x for x in rows if x["qTotTran5J"] > 0]
+        if rows and len(rows) <= 120:
+            return min(x["dEven"] for x in rows), r["lva"], r["insCode"], len(rows)
+    return sorted(parallel(one, stocks(600)), reverse=True)
+
+def card(*controls):
+    return ft.Container(ft.Column(list(controls), spacing=8), bgcolor=CARD, border_radius=14, padding=14)
+
+def pair(a, b, color=None):
+    return ft.Row([ft.Text(a, color=MUTED), ft.Text(b, color=color, weight="bold")],
+                  alignment=ft.MainAxisAlignment.SPACE_BETWEEN)
+
+def report(name, data, flow):
+    price, rsi, atr, groups = analyze(data)
+    change = (price / data[-2][2] - 1) * 100
+    values = [v for g in groups.values() for _, v in g]
+    score, buys, sells = sum(values), values.count(1), values.count(-1)
+    label, color = (("خرید", UP) if score >= 5 else ("فروش", DOWN) if score <= -5 else ("صبر", GOLD))
+    closes = [x[2] for x in data[-60:]]
+    line = UP if closes[-1] >= closes[0] else DOWN
+    chart = ft.LineChart(height=180, min_y=min(closes) * 0.98, max_y=max(closes) * 1.02,
+        data_series=[ft.LineChartData(color=line, stroke_width=2,
+            below_line_bgcolor=ft.Colors.with_opacity(0.15, line),
+            data_points=[ft.LineChartDataPoint(i, round(y)) for i, y in enumerate(closes)])])
+    cards = [
+        card(ft.Text(name, size=20, weight="bold"),
+             ft.Row([ft.Text(f"{price:,.0f}", size=34, weight="bold"),
+                     ft.Text(f"{change:+.2f}%", size=18, color=UP if change >= 0 else DOWN)],
+                    alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+             ft.Text("قیمت پایانی (ریال)، نمودار ۶۰ روز معاملاتی", size=12, color=MUTED), chart),
+        card(ft.Text(label, size=30, weight="bold", color=color),
+             ft.ProgressBar(value=(score / len(values) + 1) / 2, color=color, bgcolor=BG, bar_height=10),
+             pair(f"خرید: {buys}", f"فروش: {sells}"),
+             *([ft.Text("هشدار: اشباع خرید، خطر اصلاح قیمت", color=GOLD)] if rsi > 70 else [])),
+        card(pair("قیمت مبنا برای ورود", f"{price:,.0f}"),
+             pair("حد ضرر", f"{price - 2 * atr:,.0f}", DOWN),
+             pair("حد سود", f"{price + 3 * atr:,.0f}", UP)) if score >= 5 else ft.Container(),
+    ]
+    if flow and flow["buy_CountI"] and flow["sell_CountI"]:
+        buy = flow["buy_I_Volume"] / flow["buy_CountI"]
+        sell = flow["sell_I_Volume"] / flow["sell_CountI"]
+        net = (flow["buy_I_Volume"] - flow["sell_I_Volume"]) * price
+        cards.append(card(ft.Text("پول حقیقی، آخرین داده", weight="bold"),
+            pair("قدرت خریدار", f"{buy / sell:.2f}" if sell else "-", UP if buy >= sell else DOWN),
+            pair("ورود پول تقریبی (میلیارد تومان)", f"{net / 1e10:,.1f}", UP if net >= 0 else DOWN)))
+    words = {1: ("خرید", UP), -1: ("فروش", DOWN), 0: ("خنثی", MUTED)}
+    cards += [card(ft.Text(g, weight="bold", color=GOLD), *[pair(k, *words[v]) for k, v in items])
+              for g, items in groups.items()]
+    cards.append(ft.Text("این تحلیل توصیه سرمایه‌گذاری نیست.", size=12, color=MUTED))
+    return cards
+
+def main(page: ft.Page):
+    page.title = "Iran Stock Market Analyzer"
+    page.rtl = True
+    page.theme_mode = ft.ThemeMode.DARK
+    page.theme = ft.Theme(color_scheme_seed=GOLD)
+    page.bgcolor = BG
+    page.padding = 12
+    page.scroll = ft.ScrollMode.AUTO
+    out = ft.Column(spacing=10, horizontal_alignment=ft.CrossAxisAlignment.STRETCH)
+
+    def show(*controls):
+        out.controls = list(controls)
+        page.update()
+
+    def run(job):
+        show(ft.ProgressBar(color=GOLD))
+        def work():
+            try:
+                job()
+            except Exception as e:
+                show(card(ft.Text(f"دریافت داده انجام نشد. اینترنت و VPN را بررسی کنید.\n{e}")))
+        page.run_thread(work)
+
+    def open_symbol(code, name):
+        def job():
+            data = history(code)
+            if len(data) < 60:
+                return show(card(ft.Text("سابقه این نماد برای تحلیل کافی نیست.")))
+            try:
+                flow = get(f"/ClientType/GetClientType/{code}/1/0")["clientType"]
+            except Exception:
+                flow = None
+            saved = load()
+            held = saved.get(name, {})
+            qty = ft.TextField(label="تعداد", value=held.get("qty", ""), keyboard_type=ft.KeyboardType.NUMBER)
+            buy = ft.TextField(label="قیمت خرید (ریال)", value=held.get("buy", ""), keyboard_type=ft.KeyboardType.NUMBER)
+            def save(e):
+                all_items = load()
+                all_items[name] = {"code": code, "qty": qty.value or "", "buy": buy.value or ""}
+                store(all_items)
+                page.open(ft.SnackBar(ft.Text("در پرتفوی ذخیره شد")))
+            cards = report(name, data, flow)
+            cards.insert(2, card(*[pair(a, b) for a, b in extras(code, data)]))
+            cards.insert(3, card(qty, buy, ft.FilledButton("ذخیره در پرتفوی", on_click=save)))
+            cards.insert(4, card(ft.Text("ایچیموکو", weight="bold", color=GOLD),
+                                 *[pair(a, f"{v:,.0f}") for a, v in ichimoku(data)],
+                                 pair("الگو", triangle(data) or "دیده نشد")))
+            try:
+                cards.insert(5, card(ft.Text("پول حقیقی ۵ روز (میلیارد تومان)", weight="bold", color=GOLD),
+                    *[pair(d, f"{v:+,.1f}", UP if v >= 0 else DOWN) for d, v in money_history(code)]))
+            except Exception:
+                pass
+            show(*cards)
+        run(job)
+
+    current = {"n": "1"}
+
+    def key():
+        return "portfolio" if current["n"] == "1" else "portfolio" + current["n"]
+
+    def load():
+        return json.loads(page.client_storage.get(key()) or "{}")
+
+    def store(items):
+        page.client_storage.set(key(), json.dumps(items))
+
+    def number(text):
+        try:
+            return float(text.replace(",", "").replace("٬", ""))
+        except ValueError:
+            return 0
+
+    def remove(name):
+        items = load()
+        items.pop(name, None)
+        store(items)
+        portfolio()
+
+    def choose(e):
+        current["n"] = e.control.value
+        portfolio()
+
+    def star(name):
+        items = load()
+        items[name]["star"] = not items[name].get("star")
+        store(items)
+        portfolio()
+
+    def listing(title, job_rows):
+        def job():
+            rows = job_rows()
+            show(ft.Text(title, color=GOLD), *(rows or [card(ft.Text("موردی پیدا نشد."))]))
+        run(job)
+
+    def link(name, code, detail):
+        return card(ft.ListTile(title=ft.Text(name), subtitle=ft.Text(detail),
+                                on_click=lambda e: open_symbol(code, name)))
+
+    def portfolio():
+        def job():
+            rows, cost, value = [], 0, 0
+            items = load()
+            for name, item in sorted(items.items(), key=lambda x: not x[1].get("star")):
+                data = history(item["code"])
+                price = data[-1][2]
+                score = sum(v for g in analyze(data)[3].values() for _, v in g) if len(data) >= 60 else 0
+                label = "خرید" if score >= 5 else "فروش" if score <= -5 else "صبر"
+                lines = [ft.Text(name, size=18, weight="bold"), pair("سیگنال", label), pair("قیمت", f"{price:,.0f}")]
+                if item.get("last") and item["last"] != label:
+                    lines.append(ft.Text(f"تغییر سیگنال: {item['last']} به {label}", color=GOLD))
+                item["last"] = label
+                q, b = number(item["qty"]), number(item["buy"])
+                if q > 0 and b > 0:
+                    cost, value = cost + q * b, value + q * price
+                    lines.append(pair("سود و زیان", f"{(price / b - 1) * 100:+.1f}%", UP if price >= b else DOWN))
+                lines.append(ft.Row([ft.TextButton("تحلیل", on_click=lambda e, c=item["code"], n=name: open_symbol(c, n)),
+                                     ft.TextButton("حذف", on_click=lambda e, n=name: remove(n)),
+                                     ft.TextButton("★" if item.get("star") else "☆", on_click=lambda e, n=name: star(n))]))
+                rows.append(card(*lines))
+            store(items)
+            if cost:
+                rows.insert(0, card(pair("ارزش پرتفوی", f"{value:,.0f}"),
+                    pair("سود و زیان کل", f"{value - cost:+,.0f}", UP if value >= cost else DOWN)))
+            picker = ft.Dropdown(label="پرتفوی", value=current["n"], on_change=choose,
+                                 options=[ft.dropdown.Option(str(i)) for i in range(1, 7)])
+            show(picker, *(rows or [card(ft.Text("پرتفوی خالی است. نمادی را جستجو و ذخیره کنید."))]))
+        run(job)
+
+    def scan():
+        def job():
+            colors = lambda s: UP if s >= 5 else DOWN if s <= -5 else GOLD
+            show(ft.Text("۴۰ نماد پرمعامله، به ترتیب امتیاز", color=MUTED),
+                 *[card(ft.ListTile(title=ft.Text(n), subtitle=ft.Text(f"{p:,.0f} ریال"),
+                        trailing=ft.Text(f"{s:+d}", size=20, color=colors(s)),
+                        on_click=lambda e, c=c, n=n: open_symbol(c, n)))
+                   for s, n, c, p in market()])
+        run(job)
+
+    def events():
+        def job():
+            found = codal()
+            show(*([card(ft.Text(n, weight="bold", color=GOLD), ft.Text(t)) for n, t in found[:40]]
+                   or [card(ft.Text("اطلاعیه مرتبطی پیدا نشد."))]))
+        run(job)
+
+    def tools():
+        show(ft.FilledButton("مثلث و کنج", on_click=lambda e: listing("الگوها در ۱۰۰ نماد",
+                 lambda: [link(n, c, t) for n, c, t in triangles()])),
+             ft.FilledButton("صندوق‌های کم‌نوسان", on_click=lambda e: listing("داده ۶۰ روزه",
+                 lambda: [card(ft.Text(n, weight="bold"), pair("بازده سالانه‌شده", f"{y:.1f}%"),
+                               pair("نوسان", f"{r:.2f}%")) for y, r, n in funds()])),
+             ft.FilledButton("نمادهای تازه‌وارد", on_click=lambda e: listing("چند دقیقه ممکن است طول بکشد",
+                 lambda: [link(n, c, f"{d} روز معاملاتی") for _, n, c, d in new_listings()])))
+
+    def tab(e):
+        i = e.control.selected_index
+        (lambda: show(), portfolio, scan, events, tools)[i]()
+
+    def search(e=None):
+        q = (box.value or "").strip()
+        if not q:
+            return
+        def job():
+            found = get("/Instrument/GetInstrumentSearch/" + urllib.parse.quote(q))["instrumentSearch"]
+            if not found:
+                return show(card(ft.Text("نمادی پیدا نشد.")))
+            show(*[card(ft.ListTile(title=ft.Text(s["lVal18AFC"]), subtitle=ft.Text(s["lVal30"], color=MUTED),
+                   on_click=lambda e, s=s: open_symbol(s["insCode"], s["lVal18AFC"])))
+                   for s in found[:20]])
+        run(job)
+
+    def quick(name):
+        box.value = name
+        search()
+
+    box = ft.TextField(hint_text="جستجوی نماد", prefix_icon=ft.Icons.SEARCH, on_submit=search,
+                       filled=True, bgcolor=CARD, border_radius=14)
+    chips = ft.Row([ft.OutlinedButton(s, on_click=lambda e, s=s: quick(s))
+                    for s in ("فولاد", "فملی", "شپنا", "خودرو", "وبملت")], scroll=ft.ScrollMode.AUTO)
+    page.navigation_bar = ft.NavigationBar(on_change=tab, bgcolor=CARD, destinations=[
+        ft.NavigationBarDestination(icon=ft.Icons.SEARCH, label="تحلیل"),
+        ft.NavigationBarDestination(icon=ft.Icons.WORK, label="پرتفوی"),
+        ft.NavigationBarDestination(icon=ft.Icons.BAR_CHART, label="اسکن بازار"),
+        ft.NavigationBarDestination(icon=ft.Icons.EVENT, label="اطلاعیه‌ها"),
+        ft.NavigationBarDestination(icon=ft.Icons.BUILD, label="ابزارها")])
+    page.add(ft.SafeArea(ft.Column([
+        ft.Text("Iran Stock Market Analyzer", size=20, weight="bold", color=GOLD),
+        box, chips, out], horizontal_alignment=ft.CrossAxisAlignment.STRETCH)))
+
+if __name__ == "__main__":
+    ft.app(main)
